@@ -2,6 +2,7 @@
 #include <cmath>
 #include <stdint.h>
 #include <cuda/std/limits>
+#include <cuda/std/type_traits>
 
 #define WARP_SIZE 32
 const int BLOCK_SIZE = 1024;
@@ -258,6 +259,103 @@ __device__ void layernorm(const T * x, T * dst, const T * alpha, const T * beta,
           dst[row*ncols + col] = static_cast<T>(lhs * a + b);
       }
     }
+}
+
+// Loads elements 4*i .. 4*i+3 of x as floats, in one instruction
+// (16 bytes for f32, 8 bytes for f16/bf16). x must be aligned to 4 elements.
+template <typename T>
+__device__ __forceinline__ float4 rms_norm_load4(const T* x, int i) {
+    if constexpr (cuda::std::is_same_v<T, float>) {
+        return reinterpret_cast<const float4*>(x)[i];
+    } else {
+        // T2 is the paired type: __nv_bfloat162 or __half2
+        using T2 = cuda::std::conditional_t<cuda::std::is_same_v<T, __half>, __half2, __nv_bfloat162>;
+        const uint2 raw = reinterpret_cast<const uint2*>(x)[i];   // one 8-byte load
+        const T2 a = *reinterpret_cast<const T2*>(&raw.x);
+        const T2 b = *reinterpret_cast<const T2*>(&raw.y);
+        float2 lo, hi;
+        if constexpr (cuda::std::is_same_v<T, __half>) {
+            lo = __half22float2(a);
+            hi = __half22float2(b);
+        } else {
+            lo = __bfloat1622float2(a);
+            hi = __bfloat1622float2(b);
+        }
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+}
+
+// Stores 4 floats to elements 4*i .. 4*i+3 of dst, converting to T, in one instruction.
+template <typename T>
+__device__ __forceinline__ void rms_norm_store4(T* dst, int i, float4 v) {
+    if constexpr (cuda::std::is_same_v<T, float>) {
+        reinterpret_cast<float4*>(dst)[i] = v;
+    } else {
+        uint2 raw;
+        if constexpr (cuda::std::is_same_v<T, __half>) {
+            *reinterpret_cast<__half2*>(&raw.x) = __floats2half2_rn(v.x, v.y);
+            *reinterpret_cast<__half2*>(&raw.y) = __floats2half2_rn(v.z, v.w);
+        } else {
+            *reinterpret_cast<__nv_bfloat162*>(&raw.x) = __floats2bfloat162_rn(v.x, v.y);
+            *reinterpret_cast<__nv_bfloat162*>(&raw.y) = __floats2bfloat162_rn(v.z, v.w);
+        }
+        reinterpret_cast<uint2*>(dst)[i] = raw;   // one 8-byte store
+    }
+}
+
+// RmsNorm implementation adapted from ggml, accumulation is made using f32.
+// https://github.com/ggerganov/llama.cpp/blob/d59bd97065cd7ded6c4ecab54b1d5e0b1b11e318/ggml-cuda.cu#L523
+template <typename T, int block_size, int vpt>
+__device__ void rmsnorm_vec(const T * x, T * dst, const T * alpha, const int ncols, const float eps) {
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x;
+    const int tid   = threadIdx.x;
+
+    float4 xs[vpt];
+    float tmp = 0.0f;
+    const int ncols4 = ncols / 4;
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            xs[k] = rms_norm_load4(x + (row * ncols), i);
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp);
+    if (block_size > WARP_SIZE) {
+        __shared__ float s_sum[32];
+        int warp_id = threadIdx.x / WARP_SIZE;
+        int lane_id = threadIdx.x % WARP_SIZE;
+        if (lane_id == 0) {
+            s_sum[warp_id] = tmp;
+        }
+        __syncthreads();
+        // Only block_size / WARP_SIZE warps wrote a slot; the rest add 0.
+        tmp = lane_id < block_size / WARP_SIZE ? s_sum[lane_id] : 0.0f;
+        tmp = warp_reduce_sum(tmp);
+    }
+    const float scale = rsqrtf(tmp / ncols + eps);
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
+            if (alpha != nullptr) {
+              const float4 a = rms_norm_load4(alpha, i);
+              r.x *= a.x;
+              r.y *= a.y;
+              r.z *= a.z;
+              r.w *= a.w;
+            }
+            rms_norm_store4(dst + (row * ncols), i, r);
+          }
+      
+    }
+
+
 }
 
 // RmsNorm implementation adapted from ggml, accumulation is made using f32.
@@ -682,6 +780,23 @@ fast_argmax(const size_t src_numel, const size_t el_to_sum_per_block,
     rmsnorm<TYPENAME>(src, dst, alpha, n_cols, block_size, eps);               \
   }                                                                            \
 
+// Vectorized rmsnorm, one kernel per (block size, vectors per thread) that
+// candle-nn's dispatch can pick: rmsnorm_vec_<dtype>_<block>_<vpt>.
+#define RMSNORM_VEC_OP(TYPENAME, DTYPE, BLOCK, VPT) \
+  extern "C" __global__ void rmsnorm_vec_##DTYPE##_##BLOCK##_##VPT(            \
+      const TYPENAME *src, TYPENAME *dst, const TYPENAME *alpha,               \
+      const int n_cols, const float eps) {                                     \
+    rmsnorm_vec<TYPENAME, BLOCK, VPT>(src, dst, alpha, n_cols, eps);           \
+  }                                                                            \
+
+#define RMSNORM_VEC_OPS(TYPENAME, DTYPE) \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 32, 1)                                       \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 128, 1)                                      \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 256, 1)                                      \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 512, 1)                                      \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 1024, 1)                                     \
+  RMSNORM_VEC_OP(TYPENAME, DTYPE, 1024, 4)                                     \
+
 #define LAYERNORM_OP(TYPENAME, FN_NAME) \
   extern "C" __global__ void FN_NAME(                                          \
       const TYPENAME *src, TYPENAME *dst, const TYPENAME *alpha,               \
@@ -856,6 +971,7 @@ extern "C" __global__ void fast_sum_small_f16(
 #if __CUDA_ARCH__ >= 800
 SOFTMAX_OP(__nv_bfloat16, float, softmax_bf16)
 RMSNORM_OP(__nv_bfloat16, rmsnorm_bf16)
+RMSNORM_VEC_OPS(__nv_bfloat16, bf16)
 LAYERNORM_OP(__nv_bfloat16, layernorm_bf16)
 ROPE_OP(__nv_bfloat16, rope_bf16, rope_i_bf16, rope_thd_bf16)
 SUM_OP(__nv_bfloat16, sum_bf16)
@@ -904,6 +1020,7 @@ extern "C" __global__ void fast_argmax_bf16(
 #if __CUDA_ARCH__ >= 530
 SOFTMAX_OP(__half, float, softmax_f16)
 RMSNORM_OP(__half, rmsnorm_f16)
+RMSNORM_VEC_OPS(__half, f16)
 LAYERNORM_OP(__half, layernorm_f16)
 ROPE_OP(__half, rope_f16, rope_i_f16, rope_thd_f16)
 SUM_OP(__half, sum_f16)
@@ -916,6 +1033,7 @@ SUM_OP(uint32_t, sum_u32)
 SOFTMAX_OP(float, float, softmax_f32)
 SOFTMAX_OP(double, double, softmax_f64)
 RMSNORM_OP(float, rmsnorm_f32)
+RMSNORM_VEC_OPS(float, f32)
 RMSNORM_OP(double, rmsnorm_f64)
 LAYERNORM_OP(float, layernorm_f32)
 LAYERNORM_OP(double, layernorm_f64)

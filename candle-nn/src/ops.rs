@@ -577,6 +577,43 @@ impl candle::CustomOp2 for RmsNorm {
                 let dim_m1 = dims[dims.len() - 1];
                 let (n_rows, n_cols) = (el / dim_m1, dim_m1);
 
+                // Vectorized kernel: each thread loads 4-element chunks into
+                // registers, so x is read once. Needs whole, aligned chunks and
+                // at most 1024 threads x 4 chunks x 4 elements per row.
+                let n4 = n_cols / 4;
+                let vec_ok = n_cols % 4 == 0
+                    && layout.start_offset() % 4 == 0
+                    && alpha_layout.start_offset() % 4 == 0
+                    && T::DTYPE != candle::DType::F64
+                    && n4 <= 4096;
+                if vec_ok {
+                    let (block, vpt) = match n4 {
+                        0..=32 => (32, 1),
+                        33..=128 => (128, 1),
+                        129..=256 => (256, 1),
+                        257..=512 => (512, 1),
+                        513..=1024 => (1024, 1),
+                        _ => (1024, 4),
+                    };
+                    let name = format!("rmsnorm_vec_{}_{block}_{vpt}", T::DTYPE.as_str());
+                    let func = dev.get_or_load_func(&name, &kernels::REDUCE)?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (n_rows as u32, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    // SAFETY: Set later by running the kernel.
+                    let dst = unsafe { dev.alloc::<T>(el)? };
+                    let mut builder = func.builder();
+                    builder.arg(&src);
+                    builder.arg(&dst);
+                    builder.arg(&alpha);
+                    candle::builder_arg!(builder, n_cols as i32, self.eps);
+                    // SAFETY: ffi.
+                    unsafe { builder.launch(cfg) }.w()?;
+                    return Ok(dst);
+                }
+
                 let block_size = if n_cols < 1024 { 32 } else { 1024 };
                 let cfg = LaunchConfig {
                     grid_dim: (n_rows as u32, 1, 1),
